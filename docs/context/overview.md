@@ -50,7 +50,7 @@ Real-world benchmark data comes from the Web Data Commons Schema.org Product cor
   500k products total.
 - Vectors: `nomic-embed-text` (768-d) over name + specs + description.
 - Filter attributes: `cat_id` (LLM-proposed, human-reviewed taxonomy of 20–40 classes,
-  assigned by `qwen2.5:7b` through Ollama), `price_usd`, and `brand_id`. They are not
+  assigned by `qwen2.5:7b` through Ollama), `price_usd` (offer prices converted to USD with ECB rates), and `brand_id`. They are not
   embedded, so vectors and filters stay independent.
 - Runs as SLURM jobs (`defq`); Lawrence runs it.
 - Before benchmarking: the prototype assumes uniform numeric attributes in [0,1]. `cat_id`

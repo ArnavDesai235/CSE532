@@ -10,7 +10,7 @@ attributes** (category, price, brand) from the
 | file | content |
 |---|---|
 | `vectors.npy` | N × 768 float32, L2-normalized (cosine = dot product). Row *i* is product `id` *i* |
-| `attrs.parquet` | `id`, `cat_id` (int16), `price_usd` (float32, NaN = missing or non-USD), `brand_id` (int32, -1 = none) |
+| `attrs.parquet` | `id`, `cat_id` (int16), `price_usd` (float32, converted to USD; NaN = missing, zero or unknown currency), `price_inferred` (bool, currency guessed from the site's country TLD), `brand_id` (int32, -1 = none) |
 | `meta.json` | embedding model, dimension, row count, taxonomy (`cat_id` → name) |
 
 Defaults give N ≈ 500k products from ~20k websites.
@@ -60,7 +60,11 @@ Design choices worth keeping in the report:
   stay independent. Otherwise "nearest neighbors within category X" would be trivially easy.
 - **GTIN dedup**: the same product sold by several stores would give near-duplicate vectors
   and inflate recall.
-- **Only USD prices** are kept (no currency conversion); others are NaN.
+- **Prices are converted to USD** with ECB rates (`fx_rates.json`, fetched once by `00_download.sh` from
+  Frankfurter; the date is stored in `meta.json` as `fx_date`). Currencies not in that file, prices <= 0 and
+  offers with no currency are NaN. Offers without `priceCurrency` get a currency guessed from a country-code
+  TLD (`.co.uk` = GBP; generic `.com`/`.net`/`.org` are never guessed) and are flagged `price_inferred`;
+  set `INFER_CURRENCY=0` to disable. Decimal commas are handled (`1.299,00` = 1299, `12,50` = 12.5).
 
 ## Reviewing the taxonomy (step 3)
 
@@ -118,6 +122,15 @@ meta = json.load(open("dataset/meta.json"))
 print(v.shape, len(a))                                              # same N
 print(a.cat_id.map(dict(enumerate(meta["taxonomy"]))).value_counts(normalize=True))  # selectivity per category
 ```
+
+Smoke test (1 chunk, `TARGET_N=2000`, Nov 2026) results, so the full run's numbers can be compared:
+- Field coverage: description 76%, brand 50%, price present 73% (`price_usd` 69% after conversion), raw
+  category 5%, specs 0.7%. Specs are low because WDC itself has almost no structured attributes: in the
+  chunk, `color`/`material`/`size` are on ~0% of products and spec tables (`additionalProperty`) on ~0.5%.
+  Embedded text is effectively name + description.
+- The LLM taxonomy came out with 41 overlapping classes (several near-duplicate health/office/automotive
+  classes), which is why the manual review in step 3 matters; the merge step now caps the list at 20-40.
+- Embedding ran at ~73 rows/s (about 2,000 rows in 15 min including startup); budget accordingly for 500k.
 
 Known limitations:
 - The parser assumes WDC writes all quads of one page consecutively. This is expected but not

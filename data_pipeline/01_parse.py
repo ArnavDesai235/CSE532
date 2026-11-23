@@ -29,8 +29,16 @@ def first_lit(node, key):
     return None, None
 
 def to_price(s):
+    """'1,299.00' -> 1299.0 ; '1.299,00' -> 1299.0 ; '12,50' -> 12.5 ; '1,299' -> 1299.0"""
     if s is None: return None
-    s = re.sub(r"[^\d.,]", "", s).replace(",", "")
+    s = re.sub(r"[^\d.,]", "", s)
+    if "," in s and "." in s:
+        dec = "," if s.rfind(",") > s.rfind(".") else "."
+    elif "," in s:
+        dec = "," if s.count(",") == 1 and re.search(r",\d{1,2}$", s) else None
+    else:
+        dec = "."
+    s = s.replace(".", "").replace(",", ".") if dec == "," else s.replace(",", "")
     try: return float(s)
     except ValueError: return None
 
@@ -92,8 +100,12 @@ py3langid.set_languages(["en", "fr", "de", "es", "it", "pt", "nl", "pl", "cs", "
 def is_english(lang, name, desc):
     """Most WDC pages carry no language tag (~80% in a real chunk), so detect it from the text.
     Short ASCII-only texts (e.g. 'Nike Air Max 90') are too short for language ID: keep them."""
+    # missing values arrive as NaN (a truthy float) after DataFrame construction: coerce first
+    lang = lang if isinstance(lang, str) else ""
+    name = name if isinstance(name, str) else ""
+    desc = desc if isinstance(desc, str) else ""
     if lang: return lang.lower().startswith("en")
-    text = (name + ". " + (desc or "")[:300]).strip()
+    text = (name + ". " + desc[:300]).strip()
     if len(text) < 40: return text.isascii()
     return py3langid.classify(text)[0] == "en"
 

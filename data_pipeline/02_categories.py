@@ -3,7 +3,7 @@ Phase B: map products to it. LLM is called once per UNIQUE raw category,
 plus once per product that has no category at all.
 Usage: python 02_categories.py products.parquet products_cat.parquet
        PROPOSE_ONLY=1 python 02_categories.py ...   -> write taxonomy.json and stop (to review/edit it)"""
-import sys, os, json, time, hashlib
+import sys, os, json, time, hashlib, string
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import pandas as pd, ollama
@@ -16,10 +16,20 @@ N_MIN, N_MAX = 20, 40
 LIST_SCHEMA = {"type": "object", "properties": {"categories": {"type": "array", "items": {"type": "string"}}},
                "required": ["categories"]}
 
-def ask_json(prompt, schema):
-    r = ollama.chat(model=MODEL, format=schema, options=OPTS,
-                    messages=[{"role": "user", "content": prompt}])
-    return json.loads(r.message.content)
+# merge call: bounded array length, so constrained decoding cannot loop forever on a 7B model
+MERGE_SCHEMA = {"type": "object", "properties": {"categories": {
+                    "type": "array", "items": {"type": "string"}, "minItems": N_MIN, "maxItems": N_MAX}},
+                "required": ["categories"]}
+
+def ask_json(prompt, schema, tries=2):
+    for t in range(tries):
+        try:
+            r = ollama.chat(model=MODEL, format=schema, options={**OPTS, "num_predict": 1500},
+                            messages=[{"role": "user", "content": prompt}])
+            return json.loads(r.message.content)
+        except json.JSONDecodeError as e:   # truncated/looping output: retry once
+            print(f"ask_json: bad JSON (try {t + 1}/{tries}): {e}", flush=True)
+            if t == tries - 1: raise
 
 def build_pool(df, sample=3000):
     """Half raw category labels (most common + random tail), half product names. Names matter
@@ -44,7 +54,7 @@ def propose_taxonomy(pool, batch=150):
             cats = ask_json("Below are e-commerce category labels and product names from many websites.\n"
                             "Propose up to 15 broad product categories (2-4 words each) that cover them.\n\n"
                             + "\n".join(pool[i:i + batch]), LIST_SCHEMA)["categories"]
-            proposals.update(c.strip().title() for c in cats if c.strip())
+            proposals.update(string.capwords(c.strip()) for c in cats if c.strip())
         except Exception as e:
             print("propose batch failed:", e)
     print(f"{len(proposals)} distinct proposals")
@@ -54,8 +64,8 @@ def propose_taxonomy(pool, batch=150):
     final = ask_json("Candidate product categories, with how often each was proposed:\n\n" + cand +
                      f"\n\nMerge duplicates and near-synonyms into ONE flat list of {N_MIN}-{N_MAX} broad, "
                      "mutually exclusive categories for general e-commerce. Do not include 'Other'.",
-                     LIST_SCHEMA)["categories"]
-    final = list(dict.fromkeys(c.strip().title() for c in final if c.strip()))
+                     MERGE_SCHEMA)["categories"]
+    final = list(dict.fromkeys(string.capwords(c.strip()) for c in final if c.strip()))
     if not N_MIN <= len(final) <= N_MAX:
         print(f"WARNING: got {len(final)} categories; review {TAX_FILE}")
     return final + ["Other"]

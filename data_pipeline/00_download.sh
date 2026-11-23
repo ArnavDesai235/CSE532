@@ -12,6 +12,8 @@ mkdir -p "$WDC_DIR/raw" && cd "$WDC_DIR"
 wget -q -nc "$BASE/Product_sample.txt"
 wget -q -nc "$BASE/Product_lookup.csv"          # domain -> chunk file
 wget -q -nc "$BASE/Product_domain_stats.csv"    # per-domain counts
+# exchange rates (base USD) for price conversion; refresh by deleting fx_rates.json. Non-fatal if offline.
+[ -s fx_rates.json ] || wget -qO fx_rates.json "https://api.frankfurter.dev/v1/latest?base=USD" || rm -f fx_rates.json
 
 if [ ! -f chunks.txt ]; then
   # The directory listing has all 1,658 chunks; Product_lookup.csv only maps ~69 of them.
