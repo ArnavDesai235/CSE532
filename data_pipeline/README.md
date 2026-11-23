@@ -35,8 +35,12 @@ squeue -u $USER                      # wait for both to finish (~1-3 h total)
 # 3. Review the category list the LLM proposed (see "Reviewing the taxonomy")
 nano ~/cse532_wdc/taxonomy.json
 
-# 4. Classify + embed (GPU job, ~3-8 h)
+# 4. Classify + embed (GPU jobs). Single GPU, fine for small TARGET_N:
 bash submit.sh pipeline
+#    Full 500k run: parse -> classification sharded over 5 GPUs -> merge + embed, chained
+#    (skips step 2's taxonomy proposal, so put a reviewed taxonomy.json in $WDC_DIR first):
+bash submit.sh full                  # N_SHARDS=5 by default
+bash submit.sh classify              # resume unfinished shards after a time-out, then: bash submit.sh pipeline
 ```
 
 Logs: `data_pipeline/logs/<job-name>_<jobid>.out`; Ollama server logs: `$WDC_DIR/logs/`.
@@ -49,7 +53,7 @@ Logs: `data_pipeline/logs/<job-name>_<jobid>.out`; Ollama server logs: `$WDC_DIR
 | 0 | `00_download.sh` | login node | picks `N_CHUNKS` random chunk files (fixed `SEED`) from WDC's lookup table → `chunks.txt`, downloads them to `raw/` (resumable) |
 | 1 | `01_parse.py` via `slurm/parse.sbatch` | CPU job | N-Quads → one row per product: name, description, specs (model/color/material/size + spec table), raw category, brand, price, currency, GTIN, domain. Dedups (same page twice; same GTIN across stores), keeps English, keeps ≤ `PER_DOMAIN_CAP` random products per website, then `TARGET_N` random overall → `products.parquet`. Prints field coverage |
 | 2a | `02_categories.py` (`PROPOSE_ONLY=1`) via `slurm/propose.sbatch` | GPU job | LLM reads 3,000 sampled raw category strings, proposes categories batch by batch, merges them into 20–40 classes + `Other` → `taxonomy.json` (frozen) |
-| 2b | `02_categories.py` via `slurm/pipeline.sbatch` | GPU job | maps each **unique** raw category string to a taxonomy class (1 LLM call per unique string), then classifies products with no category from name + description → `products_cat.parquet` with `cat_id` |
+| 2b | `02_categories.py` via `slurm/pipeline.sbatch` (or sharded: `slurm/classify.sbatch`, one shard per GPU, then `pipeline.sbatch` merges the shard caches) | GPU job | maps each **unique** raw category string to a taxonomy class (1 LLM call per unique string), then classifies products with no category from name + description → `products_cat.parquet` with `cat_id` |
 | 3 | `03_embed.py` via `slurm/pipeline.sbatch` | same GPU job | embeds `name. specs. description[:400]` with `nomic-embed-text` → `dataset/` |
 
 Design choices worth keeping in the report:
@@ -130,7 +134,12 @@ Smoke test (1 chunk, `TARGET_N=2000`, Nov 2026) results, so the full run's numbe
   Embedded text is effectively name + description.
 - The LLM taxonomy came out with 41 overlapping classes (several near-duplicate health/office/automotive
   classes), which is why the manual review in step 3 matters; the merge step now caps the list at 20-40.
-- Embedding ran at ~73 rows/s (about 2,000 rows in 15 min including startup); budget accordingly for 500k.
+- Speed (V100): embedding ~73 rows/s. LLM classification with JSON-schema decoding only ~2-3 labels/s per GPU
+  (1.1/s with 1 worker, 2.2 with 8, 2.9 with 16; schema-constrained decoding does not scale with parallel
+  requests, and a free-text answer was faster, ~6/s, but agreed with the schema labels on only 71/120 products).
+  About 475k products need classifying, hence the sharded `full` mode: 5 shards at ~2.9/s is ~9 h per shard.
+  Ollama's default 32k context per slot also pushed layers off the GPU; `config.sh` now sets
+  `OLLAMA_CONTEXT_LENGTH=2048`.
 
 Known limitations:
 - The parser assumes WDC writes all quads of one page consecutively. This is expected but not

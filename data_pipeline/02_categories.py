@@ -2,8 +2,11 @@
 Phase B: map products to it. LLM is called once per UNIQUE raw category,
 plus once per product that has no category at all.
 Usage: python 02_categories.py products.parquet products_cat.parquet
-       PROPOSE_ONLY=1 python 02_categories.py ...   -> write taxonomy.json and stop (to review/edit it)"""
-import sys, os, json, time, hashlib, string
+       PROPOSE_ONLY=1 python 02_categories.py ...   -> write taxonomy.json and stop (to review/edit it)
+       SHARD_ID=i N_SHARDS=n python 02_categories.py ...  -> classify only shard i of n (key hash), save
+           category_cache.shard<i>.json and stop. Run one shard per GPU, then run without SHARD_ID: it merges
+           the shard caches and writes products_cat.parquet."""
+import sys, os, json, time, hashlib, string, glob
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import pandas as pd, ollama
@@ -12,6 +15,10 @@ MODEL = os.environ.get("LLM_MODEL", "qwen2.5:7b")
 WORKERS = int(os.environ.get("OLLAMA_NUM_PARALLEL", 8))   # match the server's parallel slots
 OPTS = {"temperature": 0, "num_ctx": 8192}
 TAX_FILE = "taxonomy.json"
+SHARD_ID = int(os.environ["SHARD_ID"]) if os.environ.get("SHARD_ID") else None   # None = normal (merge) mode
+N_SHARDS = int(os.environ.get("N_SHARDS", 1))
+def in_shard(key):
+    return SHARD_ID is None or int(hashlib.md5(key.encode()).hexdigest()[:8], 16) % N_SHARDS == SHARD_ID
 N_MIN, N_MAX = 20, 40
 LIST_SCHEMA = {"type": "object", "properties": {"categories": {"type": "array", "items": {"type": "string"}}},
                "required": ["categories"]}
@@ -80,17 +87,27 @@ def classify(text):
     except Exception:
         return "Other"
 
-CACHE_FILE = "category_cache.json"   # checkpoint: survives job time-outs, resubmit resumes
+CACHE_FILE = "category_cache.json" if SHARD_ID is None else f"category_cache.shard{SHARD_ID}.json"
+# checkpoint: survives job time-outs, resubmit resumes
 
 def load_cache():
     tax_hash = hashlib.md5(json.dumps(TAXONOMY).encode()).hexdigest()
+    cache = {"taxonomy": tax_hash, "labels": {}}
     if os.path.exists(CACHE_FILE):
         c = json.load(open(CACHE_FILE))
         if c.get("taxonomy") == tax_hash:
             print(f"resuming: {len(c['labels']):,} cached labels")
-            return c
-        print("taxonomy.json changed since last run; discarding category cache")
-    return {"taxonomy": tax_hash, "labels": {}}
+            cache = c
+        else:
+            print("taxonomy.json changed since last run; discarding category cache")
+    if SHARD_ID is None:   # normal mode: fold in labels computed by shard runs
+        for fp in sorted(glob.glob("category_cache.shard*.json")):
+            c = json.load(open(fp))
+            if c.get("taxonomy") == tax_hash:
+                cache["labels"].update(c["labels"]); print(f"merged {len(c['labels']):,} labels from {fp}")
+            else:
+                print(f"WARNING: {fp} was made with a different taxonomy; ignored")
+    return cache
 
 def save_cache(cache):
     tmp = CACHE_FILE + ".tmp"
@@ -99,8 +116,9 @@ def save_cache(cache):
 
 def run(keys, texts, cache, chunk=500):
     labels = cache["labels"]
-    todo = [(k, t) for k, t in zip(keys, texts) if k not in labels]
-    print(f"{len(keys) - len(todo):,} cached, {len(todo):,} to classify", flush=True)
+    todo = [(k, t) for k, t in zip(keys, texts) if k not in labels and in_shard(k)]
+    print(f"{sum(k in labels for k in keys):,} cached, {len(todo):,} to classify"
+          + (f" (shard {SHARD_ID}/{N_SHARDS})" if SHARD_ID is not None else ""), flush=True)
     t0 = time.time()
     with ThreadPoolExecutor(WORKERS) as ex:
         for i in range(0, len(todo), chunk):
@@ -110,7 +128,7 @@ def run(keys, texts, cache, chunk=500):
             save_cache(cache)
             done = i + len(part)
             print(f"  {done:,}/{len(todo):,}  {done / (time.time() - t0):.1f}/s", flush=True)
-    return [labels[k] for k in keys]
+    return None if SHARD_ID is not None else [labels[k] for k in keys]
 
 df = pd.read_parquet(sys.argv[1])
 
@@ -131,15 +149,19 @@ SCHEMA = {"type": "object", "properties": {"category": {"type": "string", "enum"
 cache = load_cache()
 uniq = [c for c in df.category_raw.dropna().str.strip().unique().tolist() if c]
 print(f"{len(uniq):,} unique raw categories")
-cat_map = dict(zip(uniq, run(["raw::" + c for c in uniq], [f"Category: {c}" for c in uniq], cache)))
+raw_labels = run(["raw::" + c for c in uniq], [f"Category: {c}" for c in uniq], cache)
+cat_map = dict(zip(uniq, raw_labels)) if raw_labels is not None else {}
 df["category"] = df.category_raw.str.strip().map(cat_map)
 
 # 2) products with no category -> classify from name/description
-miss = df.category.isna()
+miss = df.category_raw.fillna("").str.strip().eq("")   # no raw category (independent of shard)
 print(f"{miss.sum():,} products without category")
 m = df.loc[miss]
-df.loc[miss, "category"] = run(("prod::" + m.url + "::" + m.name).tolist(),
-                               (m.name + ". " + m.description.fillna("").str[:300]).tolist(), cache)
+prod_labels = run(("prod::" + m.url + "::" + m.name).tolist(),
+                   (m.name + ". " + m.description.fillna("").str[:300]).tolist(), cache)
+if SHARD_ID is not None:
+    print(f"shard {SHARD_ID}/{N_SHARDS} done -> {CACHE_FILE}"); sys.exit(0)
+df.loc[miss, "category"] = prod_labels
 
 df["cat_id"] = df.category.map({c: i for i, c in enumerate(TAXONOMY)}).astype("int16")
 df.to_parquet(sys.argv[2])

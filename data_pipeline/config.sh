@@ -32,7 +32,10 @@ activate_env() {
 start_ollama() {
   local port=$(( 20000 + ${SLURM_JOB_ID:-$$} % 20000 ))
   export OLLAMA_HOST=127.0.0.1:$port
-  export OLLAMA_NUM_PARALLEL=${OLLAMA_NUM_PARALLEL:-8}
+  export OLLAMA_NUM_PARALLEL=${OLLAMA_NUM_PARALLEL:-16}
+  # Without this Ollama picks a 32k-token context per slot from free VRAM; x16 slots the KV cache then pushes
+  # model layers off the GPU (measured: 17 s/request). Prompts here are < 500 tokens.
+  export OLLAMA_CONTEXT_LENGTH=${OLLAMA_CONTEXT_LENGTH:-2048}
   "$OLLAMA_BIN" serve > "$WDC_DIR/logs/ollama_${SLURM_JOB_ID:-local}.log" 2>&1 &
   OLLAMA_PID=$!
   trap 'kill $OLLAMA_PID 2>/dev/null' EXIT
