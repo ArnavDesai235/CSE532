@@ -20,5 +20,7 @@ mkdir -p logs
 start_ollama
 require_model "$LLM_MODEL"
 nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv || true
-SHARD_ID=$SLURM_ARRAY_TASK_ID N_SHARDS=$SLURM_ARRAY_TASK_COUNT \
+# N_SHARDS must be the TOTAL shard count even when only some tasks are resubmitted (e.g. --array=2),
+# where SLURM_ARRAY_TASK_COUNT would be 1; submit.sh exports it.
+SHARD_ID=$SLURM_ARRAY_TASK_ID N_SHARDS=${N_SHARDS:-$SLURM_ARRAY_TASK_COUNT} \
   python "$HERE/02_categories.py" products.parquet products_cat.parquet

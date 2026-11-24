@@ -20,14 +20,15 @@ case "${1:-first}" in
     [ -f "$WDC_DIR/taxonomy.json" ] || { echo "no taxonomy.json yet"; exit 1; }
     j=$(sbatch --parsable slurm/pipeline.sbatch)
     echo "submitted pipeline=$j ; tail -f logs/wdc-pipeline_$j.out" ;;
-  classify)   # sharded LLM classification only (resume after a time-out); N_SHARDS GPUs, default 5
+  classify)   # sharded LLM classification only (resume after a time-out); N_SHARDS GPUs, default 5.
+              # one shard only: N_SHARDS=5 sbatch --array=2 -x orion slurm/classify.sbatch
     [ -f "$WDC_DIR/taxonomy.json" ] || { echo "no taxonomy.json yet"; exit 1; }
-    N=${N_SHARDS:-5}
+    N=${N_SHARDS:-5}; export N_SHARDS=$N
     c=$(sbatch --parsable --array=0-$((N-1)) slurm/classify.sbatch)
     echo "submitted classify array=$c ($N shards); then: bash submit.sh pipeline" ;;
   full)       # parse -> sharded classify -> merge + embed, chained. Needs a reviewed taxonomy.json.
     [ -f "$WDC_DIR/taxonomy.json" ] || { echo "no taxonomy.json yet: copy a reviewed one to $WDC_DIR/"; exit 1; }
-    N=${N_SHARDS:-5}
+    N=${N_SHARDS:-5}; export N_SHARDS=$N
     p=$(sbatch --parsable slurm/parse.sbatch)
     c=$(sbatch --parsable --dependency=afterok:$p --array=0-$((N-1)) slurm/classify.sbatch)
     j=$(sbatch --parsable --dependency=afterok:$c slurm/pipeline.sbatch)
